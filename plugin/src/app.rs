@@ -509,6 +509,16 @@ impl ExtraRun {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SmithyRankInputs {
+    ranks: [bool; 3],
+    fixed: [u16; PARTS],
+    arena: bool,
+    event: bool,
+    reward: bool,
+    deviant: bool,
+}
+
 pub struct App {
     pub db: &'static Db,
     pub open: bool,
@@ -536,6 +546,7 @@ pub struct App {
     pub deviant: bool,
     /// Only armor and decorations the smithy lists right now
     pub smithy: bool,
+    smithy_rank_cache: core::cell::Cell<Option<(SmithyRankInputs, [bool; 3])>>,
     pub mindef: usize,
     pub res: [usize; RES],
     pub fixed: [u16; PARTS],
@@ -771,6 +782,7 @@ impl App {
             reward: false,
             deviant: false,
             smithy: false,
+            smithy_rank_cache: core::cell::Cell::new(None),
             mindef: 0,
             res: [0; RES],
             fixed: [0; PARTS],
@@ -904,7 +916,7 @@ impl App {
             skill_ids: skills.iter().map(|s| s.id).collect(),
             kind: self.kind,
             weapon: self.weapon as u8,
-            ranks: self.ranks,
+            ranks: self.effective_ranks(),
             forbid,
             priority: self.priority as u8,
             arena: self.arena,
@@ -1430,6 +1442,9 @@ impl App {
         if let Some(v) = &ch.targets {
             self.targets = v.clone();
         }
+        if let Some(v) = ch.smithy {
+            self.smithy = v;
+        }
     }
 
     fn do_confirmed(&mut self, action: Confirm) {
@@ -1604,6 +1619,7 @@ impl App {
         }
         let charms_changed = old.charms != inv.charms;
         self.db.set_inv(inv);
+        self.smithy_rank_cache.set(None);
         let n = self.db.inv().charms.len();
         if self.fixed_charm.is_some_and(|i| i >= n) {
             self.fixed_charm = None;
@@ -1844,7 +1860,7 @@ impl App {
             self.message = k::MSG_NO_TARGET;
             return;
         }
-        if !self.ranks.iter().any(|&r| r) {
+        if !self.effective_ranks().iter().any(|&r| r) {
             self.message = k::MSG_NO_RANK;
             return;
         }
@@ -2060,7 +2076,7 @@ impl App {
         }
         let top_free = best.iter().map(|r| r.free).max().unwrap_or(0);
         let top_def = best.iter().map(|r| r.def).max().unwrap_or(0);
-        let jewels = self.db.jewel_use(&self.ranks, self.smithy, &self.excluded_jewels);
+        let jewels = self.db.jewel_use(&self.effective_ranks(), self.smithy, &self.excluded_jewels);
         for r in best.iter_mut() {
             let c = r.craft(self.db);
             // 'Most free slots' only if the free slots can activate something more: otherwise the set is just worse
@@ -2136,6 +2152,7 @@ impl App {
         let mut c = self.cond_with(&targets, ch.forbid.unwrap_or(self.forbid), ch.mindef.unwrap_or(self.mindef), ch.res.unwrap_or(self.res), fixed, fixed_charm, &excluded);
         c.excluded_jewels = jewels;
         c.smithy = ch.smithy.unwrap_or(self.smithy);
+        c.ranks = self.ranks_for_smithy(c.smithy, fixed);
         c
     }
 
@@ -2666,12 +2683,85 @@ impl App {
     // ---- Condition screen ----
     pub fn armor_use(&self, i: usize) -> bool {
         match i {
-            0..=2 => self.ranks[i],
+            0..=2 => self.effective_ranks()[i],
             3 => self.deviant,
             4 => self.arena,
             5 => self.reward,
             _ => self.event,
         }
+    }
+
+    pub fn rank_suppressed(&self, rank: usize) -> bool {
+        rank < self.ranks.len() && self.ranks[rank] && !self.effective_ranks()[rank]
+    }
+
+    pub fn effective_ranks(&self) -> [bool; 3] {
+        self.ranks_for_smithy(self.smithy, self.fixed)
+    }
+
+    fn ranks_for_smithy(&self, enabled: bool, fixed: [u16; PARTS]) -> [bool; 3] {
+        let Some(smithy) = self.db.inv().smithy.as_ref().filter(|_| enabled) else { return self.ranks };
+        let inputs = SmithyRankInputs { ranks: self.ranks, fixed, arena: self.arena, event: self.event, reward: self.reward, deviant: self.deviant };
+        if let Some((previous, ranks)) = self.smithy_rank_cache.get() {
+            if inputs == previous {
+                return ranks;
+            }
+        }
+        let ranks = self.smithy_ranks(smithy, &fixed);
+        self.smithy_rank_cache.set(Some((inputs, ranks)));
+        ranks
+    }
+
+    /// Apply the smithy rank filter to the current selection without rewriting it.
+    fn smithy_ranks(&self, smithy: &crate::db::Smithy, fixed: &[u16; PARTS]) -> [bool; 3] {
+        let inv = self.db.inv();
+        let mut available = [false; 3];
+        for armor in &self.db.gd.armor {
+            if armor.id == crate::db::PLACEHOLDER_ARMOR {
+                continue;
+            }
+            let owned = inv.owned.contains(&armor.id);
+            let fixed = fixed.contains(&armor.id);
+            let start = armor.deviant_rank();
+            if !owned && !fixed {
+                if (armor.flags & FLAG_ARENA != 0 && !self.arena)
+                    || (armor.flags & FLAG_EVENT_COIN != 0 && !self.event)
+                    || (start != 0 && !self.deviant)
+                    || !(smithy.armor.contains(&armor.id) || (self.reward && self.db.reward_armor.contains(&armor.id)))
+                {
+                    continue;
+                }
+            }
+            if start != 0 {
+                // Only one selected rank needs to cover this deviant's starting rank.
+                let start = (start - 1) as usize;
+                if let Some(offset) = self.ranks[start..].iter().position(|&on| on) {
+                    available[start + offset] = true;
+                }
+            } else if let Some(rank) = crate::job::RANK_RARES.iter().position(|&(lo, hi)| (lo..=hi).contains(&armor.rare)) {
+                available[rank] = true;
+            }
+        }
+        let highest_armor_rank = available.iter().zip(self.ranks).rposition(|(&has, on)| has && on);
+        // The highest selected rank also allows lower-rank jewels, even if their armor rank is unchecked.
+        let jewels = self.db.jewel_use(&self.ranks, true, &[]);
+        let highest_jewel_rank = self.db.gd.jewels.iter().filter(|j| (1..=3).contains(&j.rank) && jewels.allows(j)).map(|j| (j.rank - 1) as usize).max();
+        if let Some(rank) = highest_jewel_rank {
+            match highest_armor_rank {
+                Some(armor_rank) if rank > armor_rank => {
+                    if let Some(offset) = self.ranks[rank..].iter().position(|&on| on) {
+                        available[rank + offset] = true;
+                    }
+                }
+                None => available[rank] = true,
+                _ => {}
+            }
+        }
+        let mut ranks = self.ranks;
+        for (on, has) in ranks.iter_mut().zip(available) {
+            *on &= has;
+        }
+        ranks
     }
 
     pub fn opt_value(&self, opt: Opt) -> usize {
@@ -2707,7 +2797,8 @@ impl App {
                 A if name == Opt::Resist => self.subdrop = Some((idx, self.res[idx])),
                 A => {
                     match idx {
-                        0..=2 => self.ranks[idx] = !self.ranks[idx],
+                        0..=2 if !self.rank_suppressed(idx) => self.ranks[idx] = !self.ranks[idx],
+                        0..=2 => {}
                         3 => self.deviant = !self.deviant,
                         4 => self.arena = !self.arena,
                         5 => self.reward = !self.reward,

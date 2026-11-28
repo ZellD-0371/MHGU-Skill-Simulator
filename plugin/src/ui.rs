@@ -129,9 +129,84 @@ enum Op {
     Image(ImVec2, ImVec2, ImVec2, ImVec2, u32),
 }
 
-fn exec(draw: &DrawList, op: &Op) {
+#[derive(Clone, Copy)]
+struct RectRecord {
+    frame: u64,
+    index: usize,
+    list: usize,
+    min: [u32; 2],
+    max: [u32; 2],
+    color: u32,
+    rounding: u32,
+    returned: bool,
+}
+
+struct RectTrace {
+    records: [Option<RectRecord>; 8],
+    next: usize,
+    calls: u64,
+    flushed_at: Option<u64>,
+}
+
+// Only accessed by the draw callback, including cached command replay.
+static mut RECT_TRACE: RectTrace = RectTrace {
+    records: [None; 8], next: 0, calls: 0, flushed_at: None,
+};
+
+fn flush_rect_trace() {
+    let trace = unsafe { &mut *core::ptr::addr_of_mut!(RECT_TRACE) };
+    if trace.flushed_at.is_none() {
+        trace.flushed_at = Some(crate::clock::ticks());
+        return;
+    }
+    if crate::clock::ms_since(trace.flushed_at.unwrap()) < 1000 {
+        return;
+    }
+    if trace.calls > 0 {
+        info!("[skill-sim] rect summary calls={} recent={}", trace.calls, trace.records.iter().flatten().count());
+        for offset in 0..trace.records.len() {
+            let slot = (trace.next + offset) % trace.records.len();
+            if let Some(r) = trace.records[slot] {
+                info!(
+                    "[skill-sim] rect recent frame={} op={} list=0x{:08x} min={:08x},{:08x} max={:08x},{:08x} color={:08x} rounding={:08x} returned={}",
+                    r.frame, r.index, r.list, r.min[0], r.min[1], r.max[0], r.max[1], r.color, r.rounding, r.returned
+                );
+            }
+        }
+        trace.calls = 0;
+        trace.records = [None; 8];
+        trace.next = 0;
+    }
+    trace.flushed_at = Some(crate::clock::ticks());
+}
+
+fn exec(draw: &DrawList, op: &Op, trace: Option<(u64, usize)>) {
     match op {
-        Op::Fill(a, b, c, r) => draw.add_rect_filled(*a, *b, *c, *r),
+        Op::Fill(a, b, c, r) => {
+            let slot = trace.map(|(frame, index)| {
+                // The draw callback is the sole writer. Volatile writes keep the
+                // in-flight record available even if the following FFI call fails.
+                let trace = unsafe { &mut *core::ptr::addr_of_mut!(RECT_TRACE) };
+                let slot = trace.next;
+                let record = RectRecord {
+                    frame, index, list: draw.raw() as usize,
+                    min: [a.x.to_bits(), a.y.to_bits()],
+                    max: [b.x.to_bits(), b.y.to_bits()],
+                    color: *c, rounding: r.to_bits(), returned: false,
+                };
+                unsafe { core::ptr::write_volatile(&mut trace.records[slot], Some(record)) };
+                trace.next = (slot + 1) % trace.records.len();
+                trace.calls += 1;
+                slot
+            });
+            draw.add_rect_filled(*a, *b, *c, *r);
+            if let Some(slot) = slot {
+                let trace = unsafe { &mut *core::ptr::addr_of_mut!(RECT_TRACE) };
+                if let Some(record) = &mut trace.records[slot] {
+                    unsafe { core::ptr::write_volatile(&mut record.returned, true) };
+                }
+            }
+        }
         Op::Stroke(a, b, c, r, w) => draw.add_rect(*a, *b, *c, *r, *w, ImDrawFlags::None),
         Op::Line(a, b, c, w) => draw.add_line(*a, *b, *c, *w),
         Op::Disc(p, r, c) => draw.add_circle_filled(*p, *r, *c, 16),
@@ -150,10 +225,20 @@ fn exec(draw: &DrawList, op: &Op) {
 
 /// Last frame's draw commands with the screen state of that time (App::rev, size/position) and when they were made
 struct DrawCache {
-    key: (u64, u32, u32, u32),
-    at: u64,
+    rev: u64,
+    geometry: [u32; 3],
+    at: Option<u64>,
+    trace_rects: bool,
     ops: Vec<Op>,
     hits: Vec<([f32; 4], Target)>,
+}
+
+impl DrawCache {
+    fn replay(&self, draw: &DrawList, trace_frame: Option<u64>) {
+        for (index, op) in self.ops.iter().enumerate() {
+            exec(draw, op, trace_frame.map(|frame| (frame, index)));
+        }
+    }
 }
 /// Last mouse position (screen pixels): hovering moves the cursor only when the mouse moves
 static mut LAST_MOUSE: (f32, f32) = (f32::MIN, f32::MIN);
@@ -165,6 +250,7 @@ const DRAW_REFRESH_MS: u64 = 250;
 // ---- Canvas: fits 1280x720 coordinates to the screen ----
 struct Cv {
     draw: DrawList,
+    trace_frame: Option<u64>,
     s: f32,
     ox: f32,
     oy: f32,
@@ -190,6 +276,29 @@ enum Anchor {
 }
 use Anchor::*;
 
+fn canvas_geometry() -> Option<(crate::picture::Area, f32, f32, f32)> {
+    let io = imgui::get_io();
+    let (w, h) = (io.DisplaySize.x, io.DisplaySize.y);
+    if w < 64. || h < 64. {
+        return None;
+    }
+    // Fit into the game's picture and leave the left strip for Better-Skillinfo.
+    let pic = crate::picture::area(w, h);
+    let s = (pic.w / 1280.).min(pic.h / 720.) * UI_SCALE;
+    let ox = pic.left + pic.w - 1280. * s - pic.w * 0.02;
+    let oy = pic.top + (pic.h - 720. * s) * 0.5;
+    Some((pic, s, ox, oy))
+}
+
+fn rect_trace_frame(active: bool) -> Option<u64> {
+    if active && crate::logging() && crate::input::is_recomp() {
+        flush_rect_trace();
+        Some(crate::clock::ticks())
+    } else {
+        None
+    }
+}
+
 impl Cv {
     fn new(app: &App) -> Option<Cv> {
         // Always draw on the background layer: the Forge menu and other mods' ImGui windows (Better Skillinfo panel etc.) show above ours
@@ -197,21 +306,12 @@ impl Cv {
         if draw.raw().is_null() {
             return None;
         }
-        let io = imgui::get_io();
-        let (w, h) = (io.DisplaySize.x, io.DisplaySize.y);
-        if w < 64. || h < 64. {
-            return None;
-        }
-        // Fit into the game's picture, not the whole window (black bars when their shapes differ: picture.rs)
-        let pic = crate::picture::area(w, h);
-        // Fixed size and place: on the right, leaving the left strip for Better-Skillinfo's panel
-        let s = (pic.w / 1280.).min(pic.h / 720.) * UI_SCALE;
-        let ox = pic.left + pic.w - 1280. * s - pic.w * 0.02;
-        let oy = pic.top + (pic.h - 720. * s) * 0.5;
-        Some(Cv { draw, s, ox, oy, pic, font: unsafe { FONT }, rec: core::cell::RefCell::new(Vec::with_capacity(512)), hits: Default::default(), hover: app.hover })
+        let (pic, s, ox, oy) = canvas_geometry()?;
+        let trace_frame = rect_trace_frame(app.busy() || matches!(app.screen, Screen::Results));
+        Some(Cv { draw, trace_frame, s, ox, oy, pic, font: unsafe { FONT }, rec: core::cell::RefCell::new(Vec::with_capacity(512)), hits: Default::default(), hover: app.hover })
     }
     fn put(&self, op: Op) {
-        exec(&self.draw, &op);
+        exec(&self.draw, &op, self.trace_frame.map(|frame| (frame, self.rec.borrow().len())));
         self.rec.borrow_mut().push(op);
     }
     fn p(&self, x: f32, y: f32) -> ImVec2 {
@@ -531,26 +631,50 @@ pub fn mouse_shield() {
 
 /// Our window's frame and cursor view as last drawn (screen pixels), None if not drawn: for the shared block (window_view)
 static mut SHARE: Option<([f32; 4], crate::window_view::View)> = None;
-pub fn shared_view() -> Option<([f32; 4], crate::window_view::View)> {
-    unsafe { (*core::ptr::addr_of_mut!(SHARE)).take() }
-}
 /// Same for the guest-mod block (ext_block)
 static mut EXT: Option<crate::ext_block::Ext> = None;
-pub fn shared_ext() -> Option<crate::ext_block::Ext> {
-    unsafe { (*core::ptr::addr_of_mut!(EXT)).take() }
+
+pub fn publish_shared() {
+    unsafe {
+        crate::window_view::publish((*core::ptr::addr_of!(SHARE)).as_ref());
+        crate::ext_block::publish((*core::ptr::addr_of!(EXT)).as_ref());
+    }
+}
+
+pub fn clear_frame() {
+    unsafe {
+        *core::ptr::addr_of_mut!(DRAW_CACHE) = None;
+        *core::ptr::addr_of_mut!(SHARE) = None;
+        *core::ptr::addr_of_mut!(EXT) = None;
+    }
+}
+
+/// Keep the last visible frame on screen while the worker has the app state.
+pub fn replay_last_frame() -> bool {
+    let Some(cache) = (unsafe { (*core::ptr::addr_of!(DRAW_CACHE)).as_ref() }) else { return false };
+    let Some((_, s, ox, oy)) = canvas_geometry() else { return false };
+    if cache.geometry != [s.to_bits(), ox.to_bits(), oy.to_bits()] {
+        return false;
+    }
+    let draw = DrawList::background();
+    if draw.raw().is_null() {
+        return false;
+    }
+    cache.replay(&draw, rect_trace_frame(cache.trace_rects));
+    true
 }
 
 pub fn render(app: &mut App) -> Vec<Button> {
-    let cv = Cv::new(app);
-    let share = cv.as_ref().map(|cv| {
-        let (a, b) = (cv.p(WIN.0, WIN.1), cv.p(WIN.2, WIN.3));
-        ([a.x, a.y, b.x, b.y], share_view(cv, app))
-    });
-    unsafe { *core::ptr::addr_of_mut!(SHARE) = share };
-    let ext = cv.as_ref().map(|cv| ext_view(cv, app));
-    unsafe { *core::ptr::addr_of_mut!(EXT) = ext };
-    let Some(cv) = cv else { return Vec::new() };
+    let Some(cv) = Cv::new(app) else {
+        clear_frame();
+        return Vec::new();
+    };
     let hits = draw_cached(&cv, app);
+    let (a, b) = (cv.p(WIN.0, WIN.1), cv.p(WIN.2, WIN.3));
+    unsafe {
+        *core::ptr::addr_of_mut!(SHARE) = Some(([a.x, a.y, b.x, b.y], share_view(&cv, app)));
+        *core::ptr::addr_of_mut!(EXT) = Some(ext_view(&cv, app));
+    }
     mouse(&cv, app, &hits)
 }
 
@@ -857,25 +981,24 @@ fn mouse(cv: &Cv, app: &mut App, hits: &[([f32; 4], Target)]) -> Vec<Button> {
 
 /// Draw (or re-issue the cached draw) and return the mouse targets of this frame
 fn draw_cached(cv: &Cv, app: &mut App) -> Vec<([f32; 4], Target)> {
-    let cv = cv;
-    // If the screen state (rev) and size/position match last frame, re-issue last frame's draw commands.
-    // Not cached while a window that changes every frame (progress bar, elapsed time) is shown.
-    let key = (app.rev, cv.s.to_bits(), cv.ox.to_bits(), cv.oy.to_bits());
+    let rev = app.rev;
+    let geometry = [cv.s.to_bits(), cv.ox.to_bits(), cv.oy.to_bits()];
+    let trace_rects = app.busy() || matches!(app.screen, Screen::Results);
+    // Animated frames are rebuilt when the app is available and kept for lock timeouts.
     let animated = app.job.is_some() || app.job_out.is_some() || app.building.is_some() || app.diag_run.is_some() || app.diag_out.is_some() || app.extra_busy();
     let cache = unsafe { &mut *core::ptr::addr_of_mut!(DRAW_CACHE) };
     if !animated {
-        if let Some(c) = cache.as_ref() {
-            if c.key == key && crate::clock::ms_since(c.at) < DRAW_REFRESH_MS {
-                for op in &c.ops {
-                    exec(&cv.draw, op);
-                }
+        if let Some(c) = cache.as_mut() {
+            if c.rev == rev && c.geometry == geometry && c.at.is_some_and(|at| crate::clock::ms_since(at) < DRAW_REFRESH_MS) {
+                c.trace_rects = trace_rects;
+                c.replay(&cv.draw, cv.trace_frame);
                 return c.hits.clone();
             }
         }
     }
     draw_all(cv, app);
     let hits = cv.hits.take();
-    *cache = (!animated).then(|| DrawCache { key, at: crate::clock::ticks(), ops: cv.rec.take(), hits: hits.clone() });
+    *cache = Some(DrawCache { rev, geometry, at: (!animated).then(crate::clock::ticks), trace_rects, ops: cv.rec.take(), hits: hits.clone() });
     hits
 }
 
@@ -959,7 +1082,7 @@ fn sub_summary(app: &App, opt: Opt) -> String {
             return t(app, k::ARMOR_ALL).into();
         }
         let mut on: Vec<String> = (0..ARMOR_USE).filter(|&i| app.armor_use(i)).map(|i| tl(app, k::ARMOR_SHORT, i).into()).collect();
-        if app.ranks.iter().all(|&r| r) {
+        if app.effective_ranks().iter().all(|&r| r) {
             let joined = format!("{}~{}", tl(app, k::ARMOR_SHORT, 0), tl(app, k::ARMOR_SHORT, 2));
             on = core::iter::once(joined).chain(on.into_iter().skip(3)).collect();
         }
@@ -1087,8 +1210,15 @@ fn draw_main(cv: &Cv, app: &App) {
             let y = top + 46. + i as f32 * 42.;
             cv.row(480., y - 5., 808., y + 33., i == idx, Target::Sub(i));
             if opt == Opt::Armor {
-                cv.tx(500., y, t(app, armor_keys[i]), 19., TEXT);
-                cv.checkbox(776., y + 4., app.armor_use(i));
+                let label = t(app, armor_keys[i]);
+                if app.rank_suppressed(i) {
+                    cv.tx(500., y, label, 19., MUTED);
+                    cv.line(500., y + 15., 500. + cv.measure(19., label), y + 15., MUTED, 1.);
+                    cv.outline(776., y + 4., 794., y + 22., MUTED);
+                } else {
+                    cv.tx(500., y, label, 19., TEXT);
+                    cv.checkbox(776., y + 4., app.armor_use(i));
+                }
             } else {
                 cv.tx(500., y, tl(app, k::RES, i), 19., RES_COLORS[i]);
                 let v = RES_STEPS[app.res[i]];

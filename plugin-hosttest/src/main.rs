@@ -717,11 +717,23 @@ fn main() {
         let target = vec![skill_id(db, 145, db.gd.skills.iter().filter(|s| s.tree == 145 && s.threshold > 0).map(|s| s.threshold).min().unwrap())];
         let series: std::collections::BTreeSet<u16> = db.gd.armor.iter().filter(|a| a.skills.iter().any(|s| s.tree == 145 && s.pt > 0)).map(|a| a.id).collect();
         let without: std::collections::BTreeSet<u16> = all_armor.difference(&series).copied().collect();
-        let a = run(db::Inv { loaded: true, smithy: smithy(without.clone(), all_jewels.clone(), 1), ..Default::default() }, target.clone(), true);
-        let named = a.diag.iter().any(|(l, _)| matches!(l, app::DiagLabel::Smithy));
+        let mut a = run(db::Inv { loaded: true, smithy: smithy(without.clone(), all_jewels.clone(), 1), ..Default::default() }, target.clone(), true);
+        let suggestion = a.diag.iter().position(|(l, _)| matches!(l, app::DiagLabel::Smithy));
+        let named = suggestion.is_some();
         if !a.results.is_empty() || !named {
             println!("  실패: 대장간에 없는 홍두 방어구 결과 {}개, 원인 분석 대장간 제안 {named}", a.results.len());
             ok = false;
+        }
+        if let Some(index) = suggestion {
+            for _ in 0..index {
+                a.press(Button::Down);
+            }
+            a.press(Button::A);
+            run_to_end(&mut a);
+            if a.smithy || a.results_cached || a.results.is_empty() || a.diag.iter().any(|(l, _)| matches!(l, app::DiagLabel::Smithy)) {
+                println!("  실패: 대장간 제한 끄기 적용 후 제한 {}, 캐시 {}, 결과 {}개", a.smithy, a.results_cached, a.results.len());
+                ok = false;
+            }
         }
         let a = run(db::Inv { loaded: true, smithy: smithy(all_armor.clone(), all_jewels.clone(), 2), ..Default::default() }, target.clone(), true);
         if a.results.is_empty() {
@@ -743,7 +755,57 @@ fn main() {
             println!("  실패: 장식품 목록 비움 -> 장식품 쓴 세트 {used}개 (목록 전체일 때 {used_all}개)");
             ok = false;
         }
+        // Turning the option on drops unavailable ranks, keeping ranks that contribute armor or jewels.
+        let armor = |lo, hi| db.gd.armor.iter().find(|a| (lo..=hi).contains(&a.rare) && a.flags == 0 && a.id != db::PLACEHOLDER_ARMOR).unwrap().id;
+        let low = armor(1, 3);
+        let g = armor(8, 10);
+        let high_jewel = db.gd.jewels.iter().find(|j| j.rank == 2).unwrap().id;
+        let g_jewel = db.gd.jewels.iter().find(|j| j.rank == 3).unwrap().id;
+        let smithy_row = app::OPTIONS.iter().position(|&o| o == app::Opt::Smithy).unwrap();
+        let toggle = |a: &mut App| {
+            a.col = 1;
+            a.row = smithy_row;
+            a.press(Button::A);
+        };
+        for (owned, jewels, ranks, expected) in [
+            (None, None, [true, true, true], [true, false, false]),
+            (Some(g), None, [true, true, true], [true, false, true]),
+            (Some(g), Some(high_jewel), [true, true, true], [true, false, true]),
+            (None, Some(g_jewel), [true, true, true], [true, false, true]),
+            (None, Some(high_jewel), [true, false, true], [true, false, true]),
+            (None, None, [false, false, true], [false, false, false]),
+        ] {
+            db.set_inv(db::Inv {
+                loaded: true,
+                owned: owned.into_iter().collect(),
+                smithy: smithy([low].into_iter().collect(), jewels.into_iter().collect(), 6),
+                ..Default::default()
+            });
+            let mut a = App::new(db);
+            a.ranks = ranks;
+            toggle(&mut a);
+            if !a.smithy || a.ranks != ranks || a.cond().ranks != expected {
+                println!("  실패: 대장간 제한 켜기 후 검색 등급 {:?}, 기대 {expected:?}", a.cond().ranks);
+                ok = false;
+            }
+            if let Some(index) = (0..3).find(|&i| ranks[i] && !expected[i]) {
+                a.sub = Some((app::Opt::Armor, index));
+                a.press(Button::A);
+                a.press(Button::B);
+            }
+            toggle(&mut a);
+            if a.smithy || a.ranks != ranks || a.cond().ranks != ranks {
+                println!("  실패: 대장간 제한을 끈 뒤 기존 등급 선택이 복구되지 않음");
+                ok = false;
+            }
+        }
         db.set_inv(db::Inv::default());
+        let mut a = App::new(db);
+        toggle(&mut a);
+        if a.ranks != [true; 3] || a.message != k::MSG_SMITHY_UNREAD {
+            println!("  실패: 대장간 목록을 읽을 수 없을 때 등급이 바뀌거나 경고가 사라짐");
+            ok = false;
+        }
         println!("대장간에서 만들 수 있는 장비만: {}", if ok { "맞음" } else { "틀림" });
         if !ok {
             fails += 1;

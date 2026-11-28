@@ -159,14 +159,15 @@ static mut BLOCK: WindowBlock = WindowBlock {
 static mut LAST: Option<View> = None;
 
 /// Every frame on the game thread: the window rectangle and cursor view when drawn this frame, else None
-pub fn publish(drawn: Option<([f32; 4], View)>) {
+pub fn publish(drawn: Option<&([f32; 4], View)>) {
     use core::ptr::{addr_of, addr_of_mut, read_volatile, write_volatile};
     unsafe {
         let b = addr_of_mut!(BLOCK);
-        let Some(([l, t, r, btm], view)) = drawn else {
+        let Some((rect, view)) = drawn else {
             write_volatile(addr_of_mut!((*b).open), 0);
             return;
         };
+        let [l, t, r, btm] = *rect;
         // Everything else first, the frame counter last (a reader that sees a new frame sees complete fields)
         write_volatile(addr_of_mut!((*b).left), l);
         write_volatile(addr_of_mut!((*b).top), t);
@@ -190,6 +191,7 @@ pub fn publish(drawn: Option<([f32; 4], View)>) {
             write_volatile(addr_of_mut!((*b).count), n as u32);
             let s = read_volatile(addr_of!((*b).serial));
             write_volatile(addr_of_mut!((*b).serial), s.wrapping_add(1));
+            *last = Some(view.clone());
         }
         let n = view.rects.len().min(MAX_RECTS);
         for i in 0..MAX_RECTS {
@@ -197,7 +199,6 @@ pub fn publish(drawn: Option<([f32; 4], View)>) {
             write_volatile(addr_of_mut!((*b).rect[i]), rect);
         }
         write_volatile(addr_of_mut!((*b).rects), n as u32);
-        *last = Some(view);
         write_volatile(addr_of_mut!((*b).open), 1);
         let f = read_volatile(addr_of!((*b).frame));
         write_volatile(addr_of_mut!((*b).frame), f.wrapping_add(1));

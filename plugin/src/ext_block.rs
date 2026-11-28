@@ -48,7 +48,7 @@ pub struct Piece {
 }
 
 /// What we publish this frame (built by ui.rs)
-#[derive(Clone, Default, PartialEq)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub struct Ext {
     pub screen: u32,
     pub overlay: u32,
@@ -130,7 +130,7 @@ pub fn guest_modal() -> bool {
 }
 
 /// Every frame on the game thread: the view when the window was drawn this frame, else None
-pub fn publish(drawn: Option<Ext>) {
+pub fn publish(drawn: Option<&Ext>) {
     use core::ptr::{addr_of, addr_of_mut, read_volatile, write_volatile};
     unsafe {
         let b = addr_of_mut!(BLOCK);
@@ -165,7 +165,7 @@ pub fn publish(drawn: Option<Ext>) {
         };
         write_volatile(addr_of_mut!((*b).hint), hint);
         write_volatile(addr_of_mut!((*b).scale), ext.scale);
-        *last = Some(ext);
+        *last = Some(*ext);
         write_volatile(addr_of_mut!((*b).open), 1);
         let f = read_volatile(addr_of!((*b).frame));
         write_volatile(addr_of_mut!((*b).frame), f.wrapping_add(1));
