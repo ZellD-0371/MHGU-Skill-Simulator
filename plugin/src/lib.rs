@@ -29,6 +29,7 @@ mod app;
 mod clock;
 mod db;
 mod generated;
+mod hook_site;
 mod input;
 mod inventory;
 mod job;

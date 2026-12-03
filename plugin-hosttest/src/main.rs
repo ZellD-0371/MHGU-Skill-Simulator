@@ -11,6 +11,8 @@ mod db;
 mod job;
 #[path = "../../plugin/src/set.rs"]
 mod set;
+#[path = "../../plugin/src/hook_site.rs"]
+mod hook_site;
 #[path = "../../plugin/src/prompts.rs"]
 #[allow(dead_code)]
 mod prompts;
@@ -884,6 +886,28 @@ fn main() {
         db.set_inv(db::Inv::default());
         println!("장식품 제외: {}", if ok { "맞음" } else { "틀림" });
         if !ok {
+            fails += 1;
+        }
+    }
+    // 14. Hook site check: another mod's Forge hook is a chain wherever its target sits (Recomp 0.21.1 loads KatSmithy
+    //     at 0xF0100000: its +0x3de4f8 hook jumps to 0xF011C26C)
+    {
+        use hook_site::{classify, Site};
+        let site = 0x3de4f8 + 0x200000;
+        let orig = [0xe3a02010u32, 0xe3a00040, 0xe0022821, 0xe0000821];
+        let cases = [
+            ([0xe3a02010, 0xe3a00040, 0xe0022821, 0xe0000821], Site::Original),
+            ([0xe51ff004, 0xf011c26c, orig[2], orig[3]], Site::Chained),
+            ([0xe51ff004, 0x03a8_1234, orig[2], orig[3]], Site::Chained),
+            ([0xe51ff004, 0xf011c26e, orig[2], orig[3]], Site::Unknown),
+            ([0xe51ff004, 0, orig[2], orig[3]], Site::Unknown),
+            ([0xe51ff004, site, orig[2], orig[3]], Site::Unknown),
+            ([0xe51ff004, 0xf011c26c, 0xdeadbeef, orig[3]], Site::Unknown),
+        ];
+        let bad: Vec<_> = cases.iter().filter(|(w, want)| classify(w, &orig, site) != *want).collect();
+        println!("훅 위치 판정(0xF01 영역 체인 포함): {}", if bad.is_empty() { "맞음" } else { "틀림" });
+        if !bad.is_empty() {
+            println!("  실패: {:x?}", bad);
             fails += 1;
         }
     }

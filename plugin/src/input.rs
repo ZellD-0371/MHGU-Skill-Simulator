@@ -292,15 +292,12 @@ unsafe extern "C" fn handheld(s: u32, id: u32) {
 pub fn check_site(base: u32, offset: u32, expected: &[u32]) {
     let site = base + offset;
     let words: alloc::vec::Vec<u32> = (0..expected.len() as u32).map(|i| unsafe { rd(site + i * 4) }).collect();
-    if words == expected {
-        return;
-    }
-    let target = unsafe { rd(site + 4) };
-    let hooked = words[0] == 0xe51ff004 && (0x10000..0xeffff000).contains(&target) && words.get(2..) == expected.get(2..);
-    if hooked {
-        info!("[skill-sim] +0x{:x}: another mod hooked it first; chaining", offset);
-    } else {
-        warn!("[skill-sim] warning: unexpected code at +0x{:x} ({:08x?}); hooking anyway", offset, words);
+    match crate::hook_site::classify(&words, expected, site) {
+        crate::hook_site::Site::Original => {}
+        crate::hook_site::Site::Chained => info!("[skill-sim] +0x{:x}: another mod hooked it first; chaining", offset),
+        crate::hook_site::Site::Unknown => {
+            warn!("[skill-sim] warning: unexpected code at +0x{:x} ({:08x?}); hooking anyway", offset, words)
+        }
     }
 }
 

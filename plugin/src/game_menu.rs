@@ -45,8 +45,11 @@ static LANG: AtomicU32 = AtomicU32::new(0);
 /// so we sit after anything another mod appended before us
 static TOWN_INDEX: AtomicU32 = AtomicU32::new(u32::MAX);
 
+/// The menu's names array and its texts may be another mod's (a mod adding its own entry): with Recomp 0.21.1 a big
+/// plugin and its data sit at 0xF0100000, so only the last page is refused (the game-object checks elsewhere keep
+/// their bound)
 fn valid(p: u32) -> bool {
-    (0x10000..0xeffff000).contains(&p)
+    (0x10000..0xffff0000).contains(&p)
 }
 unsafe fn rd(p: u32) -> u32 {
     unsafe { core::ptr::read_unaligned(p as *const u32) }
